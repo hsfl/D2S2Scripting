@@ -20,6 +20,16 @@ namespace D2S2.Testing
         private const string SimGenIp =
             "192.168.150.177";
 
+        // Send MOTQ at this rate, independent of the D2S2
+        // step size.
+        private const double SendIntervalSeconds =
+            0.1;
+
+        // Send each MOTQ this long before the time it applies,
+        // so it is already in SimGEN when needed.
+        private const double LeadSeconds =
+            1.0;
+
 
         private SatelliteModelBase sat;
 
@@ -32,6 +42,10 @@ namespace D2S2.Testing
         private DateTime simulationStart;
 
         private bool canReportProgress;
+
+        private double nextSendElapsed;
+
+        private int lateSends;
 
 
         // ====================================================
@@ -72,6 +86,9 @@ namespace D2S2.Testing
             simgen =
                 new SimGenClient();
 
+            simgen.Log =
+                message => ReportProgress(message);
+
 
             ReportProgress(
                 "Connecting to SimGEN at " +
@@ -101,6 +118,53 @@ namespace D2S2.Testing
             {
                 if (simgen != null)
                 {
+                    // Stop SimGEN however the script ends:
+                    // cancelled, failed or finished.
+                    try
+                    {
+                        ReportProgress(
+                            "Stopping SimGEN...");
+
+                        simgen.End();
+
+                        // Poll until SimGEN leaves Running (5),
+                        // for up to 5 s.
+                        Stopwatch stopWait =
+                            Stopwatch.StartNew();
+
+                        int status =
+                            simgen.GetStatus();
+
+                        while (status == 5 &&
+                               stopWait.ElapsedMilliseconds < 5000)
+                        {
+                            Thread.Sleep(100);
+
+                            status =
+                                simgen.GetStatus();
+                        }
+
+                        string reply;
+
+                        while (simgen.Notable.TryDequeue(out reply))
+                        {
+                            ReportProgress(
+                                "SimGEN reply: " +
+                                reply);
+                        }
+
+                        ReportProgress(
+                            status == 5
+                                ? "SimGEN is still running after END."
+                                : "SimGEN stopped (status " + status + ").");
+                    }
+                    catch (Exception ex)
+                    {
+                        ReportProgress(
+                            "Could not stop SimGEN: " +
+                            ex.Message);
+                    }
+
                     simgen.Close();
                 }
             }
@@ -172,6 +236,39 @@ namespace D2S2.Testing
 
 
             return result;
+        }
+
+
+        // ====================================================
+        // ECEF acceleration of a free-flying satellite:
+        // point-mass gravity plus the centrifugal and
+        // Coriolis terms of the rotating ECEF frame.
+        // (J2 and drag are ignored: ~0.01 m/s^2.)
+        // ====================================================
+        private void GetEcefAcceleration(
+            Vector3d r,
+            Vector3d v,
+            out double ax,
+            out double ay,
+            out double az)
+        {
+            const double Mu =
+                3.986004418e14;
+
+            const double W =
+                7.2921151467e-5;
+
+            double r2 =
+                r.X * r.X +
+                r.Y * r.Y +
+                r.Z * r.Z;
+
+            double k =
+                -Mu / (r2 * Math.Sqrt(r2));
+
+            ax = k * r.X + W * W * r.X + 2.0 * W * v.Y;
+            ay = k * r.Y + W * W * r.Y - 2.0 * W * v.X;
+            az = k * r.Z;
         }
 
 
@@ -409,9 +506,39 @@ namespace D2S2.Testing
             }
 
 
+            // =================================================
+            // Don't start until D2S2 reaches a 6 s boundary,
+            // so SetStartTime does not move SimGEN's start
+            // forward. Elapsed time is then measured from the
+            // same start time SimGEN uses.
+            // =================================================
+            if (firstIteration)
+            {
+                if (simTime.Second % 6 != 0)
+                {
+                    return;
+                }
+
+                simulationStart =
+                    new DateTime(
+                        simTime.Ticks -
+                        simTime.Ticks % TimeSpan.TicksPerSecond,
+                        simTime.Kind
+                    );
+            }
+
+
             double elapsed =
                 (simTime - simulationStart)
                 .TotalSeconds;
+
+
+            // Only send at the MOTQ rate.
+            if (!firstIteration &&
+                elapsed + 1e-9 < nextSendElapsed)
+            {
+                return;
+            }
 
 
             // =================================================
@@ -524,28 +651,50 @@ namespace D2S2.Testing
                     simTime);
 
                 // ---------------------------------------------
-                // Initial MOTQ
+                // Initial position (WGS84 geodetic).
+                // Height from the ellipsoid:
+                //   h = p / cos(lat) - N
                 // ---------------------------------------------
-                simgen.SendMotionQuaternion(
-                    elapsed,
+                double initLatitude;
+                double initLongitude;
 
-                    positionEcef.X,
-                    positionEcef.Y,
-                    positionEcef.Z,
-
-                    velocityEcef.X,
-                    velocityEcef.Y,
-                    velocityEcef.Z,
-
-                    q0,
-                    q1,
-                    q2,
-                    q3
+                GetGeodeticRadians(
+                    positionEcef,
+                    out initLatitude,
+                    out initLongitude
                 );
 
+                double sinInitLat =
+                    Math.Sin(initLatitude);
+
+                double primeVertical =
+                    6378137.0 /
+                    Math.Sqrt(
+                        1.0 -
+                        6.69437999014e-3 * sinInitLat * sinInitLat);
+
+                double initHeight =
+                    Math.Sqrt(
+                        positionEcef.X * positionEcef.X +
+                        positionEcef.Y * positionEcef.Y) /
+                    Math.Cos(initLatitude) -
+                    primeVertical;
+
+                simgen.SetInitialPosition(
+                    initLatitude * 180.0 / Math.PI,
+                    initLongitude * 180.0 / Math.PI,
+                    initHeight
+                );
 
                 ReportProgress(
-                    "Initial MOTQ sent.");
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Initial position sent: lat={0:F6} deg, lon={1:F6} deg, h={2:F1} m",
+                        initLatitude * 180.0 / Math.PI,
+                        initLongitude * 180.0 / Math.PI,
+                        initHeight
+                    )
+                );
 
                 simgen.Arm();
 
@@ -577,6 +726,49 @@ namespace D2S2.Testing
                 ReportProgress(
                     "SimGEN Armed.");
 
+                // ---------------------------------------------
+                // Initial MOTQ
+                //
+                // Sent after Armed: SimGEN rejects timed
+                // commands while the scenario is loading.
+                // ---------------------------------------------
+                double ax0;
+                double ay0;
+                double az0;
+
+                GetEcefAcceleration(
+                    positionEcef,
+                    velocityEcef,
+                    out ax0,
+                    out ay0,
+                    out az0
+                );
+
+                simgen.SendMotionQuaternion(
+                    elapsed,
+
+                    positionEcef.X,
+                    positionEcef.Y,
+                    positionEcef.Z,
+
+                    velocityEcef.X,
+                    velocityEcef.Y,
+                    velocityEcef.Z,
+
+                    ax0,
+                    ay0,
+                    az0,
+
+                    q0,
+                    q1,
+                    q2,
+                    q3
+                );
+
+
+                ReportProgress(
+                    "Initial MOTQ sent.");
+
                 simgen.Run();
 
                 ReportProgress(
@@ -588,7 +780,13 @@ namespace D2S2.Testing
                 ReportProgress(
                     "SimGEN Running.");
 
+                // Start the clock when Running is seen. Status
+                // is now polled every 50 ms with fresh replies,
+                // so this is close to SimGEN's time zero.
                 realTimeClock.Start();
+
+                nextSendElapsed =
+                    elapsed + SendIntervalSeconds;
 
                 firstIteration = false;
 
@@ -607,6 +805,7 @@ namespace D2S2.Testing
 
             double waitSeconds =
                 elapsed -
+                LeadSeconds -
                 wallElapsed;
 
 
@@ -626,6 +825,34 @@ namespace D2S2.Testing
             }
 
 
+            // Late = arrives after the time it applies.
+            if (realTimeClock.Elapsed.TotalSeconds > elapsed)
+            {
+                lateSends++;
+            }
+
+
+            // Next send slot (skip slots if the D2S2 step is
+            // larger than the send interval).
+            while (nextSendElapsed <= elapsed)
+            {
+                nextSendElapsed += SendIntervalSeconds;
+            }
+
+
+            double ax;
+            double ay;
+            double az;
+
+            GetEcefAcceleration(
+                positionEcef,
+                velocityEcef,
+                out ax,
+                out ay,
+                out az
+            );
+
+
             // =================================================
             // Send current ECEF state + attitude to SimGEN.
             // =================================================
@@ -639,6 +866,10 @@ namespace D2S2.Testing
                 velocityEcef.X,
                 velocityEcef.Y,
                 velocityEcef.Z,
+
+                ax,
+                ay,
+                az,
 
                 q0,
                 q1,
@@ -666,17 +897,46 @@ namespace D2S2.Testing
                         positionEcef.Z
                     )
                 );
+
+                if (lateSends > 0)
+                {
+                    ReportProgress(
+                        "Warning: " +
+                        lateSends +
+                        " MOTQ(s) sent late since the last report.");
+
+                    lateSends = 0;
+                }
+
+                string reply;
+
+                while (simgen.Notable.TryDequeue(out reply))
+                {
+                    ReportProgress(
+                        "SimGEN reply: " +
+                        reply);
+                }
             }
         }
 
 
         // ====================================================
-        // Don't stop early.
+        // Stop if SimGEN's run has ended (status 7).
         // ====================================================
         public override bool HaltSimulation(
             DateTime simTime,
             object userContext)
         {
+            if (!firstIteration &&
+                simgen != null &&
+                simgen.LastStatus == 7)
+            {
+                ReportProgress(
+                    "SimGEN run ended (status 7). Stopping.");
+
+                return true;
+            }
+
             return false;
         }
     }

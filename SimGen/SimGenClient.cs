@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -13,9 +16,33 @@ namespace D2S2.Testing
         private TcpClient client;
         private NetworkStream stream;
 
+        // Background thread that reads every SimGEN reply, so
+        // unread replies never back up into SimGEN.
+        private Thread readerThread;
+        private volatile bool running;
+        private volatile int lastStatus = -1;
+        private long replyCount;
+
+        // Replies with data or errors in them, for logging.
+        public readonly ConcurrentQueue<string> Notable =
+            new ConcurrentQueue<string>();
+
+        // Optional progress log (set by the bridge).
+        public Action<string> Log;
+
+        // Newest status from any SimGEN reply.
+        public int LastStatus
+        {
+            get { return lastStatus; }
+        }
+
         public void Connect(string ipAddress)
         {
             client = new TcpClient();
+
+            // Disable Nagle so MOTQs are not held back and
+            // then sent in bursts.
+            client.NoDelay = true;
 
             client.Connect(
                 ipAddress,
@@ -24,13 +51,23 @@ namespace D2S2.Testing
 
             stream = client.GetStream();
 
-            stream.ReadTimeout = 5000;
+            // No ReadTimeout: the reader thread blocks in Read.
             stream.WriteTimeout = 5000;
+
+            running = true;
+
+            readerThread =
+                new Thread(ReadLoop);
+
+            readerThread.IsBackground = true;
+            readerThread.Start();
         }
 
 
         public void Close()
         {
+            running = false;
+
             if (stream != null)
             {
                 stream.Close();
@@ -41,6 +78,12 @@ namespace D2S2.Testing
             {
                 client.Close();
                 client = null;
+            }
+
+            if (readerThread != null)
+            {
+                readerThread.Join(1000);
+                readerThread = null;
             }
         }
 
@@ -66,29 +109,107 @@ namespace D2S2.Testing
         }
 
 
-        public string Receive()
+        // Runs on the reader thread. Splits the byte stream
+        // into replies, assuming each reply ends in </msg>.
+        private void ReadLoop()
         {
-            if (stream == null)
-            {
-                throw new Exception(
-                    "SimGEN connection is not open.");
-            }
+            NetworkStream s =
+                stream;
 
             byte[] buffer =
                 new byte[4096];
 
-            int bytesRead =
-                stream.Read(
-                    buffer,
-                    0,
-                    buffer.Length
-                );
+            StringBuilder pending =
+                new StringBuilder();
 
-            return Encoding.ASCII.GetString(
-                buffer,
-                0,
-                bytesRead
-            );
+            try
+            {
+                while (running)
+                {
+                    int bytesRead =
+                        s.Read(
+                            buffer,
+                            0,
+                            buffer.Length
+                        );
+
+                    if (bytesRead <= 0)
+                    {
+                        return;
+                    }
+
+                    pending.Append(
+                        Encoding.ASCII.GetString(
+                            buffer,
+                            0,
+                            bytesRead
+                        )
+                    );
+
+                    while (true)
+                    {
+                        string text =
+                            pending.ToString();
+
+                        int end =
+                            text.IndexOf("</msg>");
+
+                        if (end < 0)
+                        {
+                            // Fallback if replies are not
+                            // wrapped in <msg>.
+                            if (text.IndexOf("<msg>") < 0 &&
+                                text.IndexOf("</status>") >= 0)
+                            {
+                                HandleReply(text);
+                                pending.Length = 0;
+                            }
+
+                            break;
+                        }
+
+                        end += "</msg>".Length;
+
+                        HandleReply(
+                            text.Substring(0, end));
+
+                        pending.Remove(0, end);
+                    }
+                }
+            }
+            catch (IOException)
+            {
+                // Connection closed.
+            }
+            catch (ObjectDisposedException)
+            {
+                // Connection closed.
+            }
+        }
+
+
+        private void HandleReply(
+            string reply)
+        {
+            int status;
+
+            if (int.TryParse(
+                    GetTag(reply, "status").Trim(),
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out status))
+            {
+                lastStatus = status;
+            }
+
+            if (GetTag(reply, "data").Trim().Length > 0 ||
+                reply.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Notable.Enqueue(reply.Trim());
+            }
+
+            Interlocked.Increment(
+                ref replyCount);
         }
 
 
@@ -133,28 +254,29 @@ namespace D2S2.Testing
 
         public int GetStatus()
         {
+            long before =
+                Interlocked.Read(ref replyCount);
+
             Send("NULL\r");
 
-            string response =
-                Receive();
+            // Wait for a reply that arrived after the NULL.
+            Stopwatch waited =
+                Stopwatch.StartNew();
 
-            string status =
-                GetTag(
-                    response,
-                    "status"
-                );
-
-            if (status.Length == 0)
+            while (Interlocked.Read(ref replyCount) == before)
             {
-                throw new Exception(
-                    "Could not find SimGEN status in response: " +
-                    response);
+                if (waited.ElapsedMilliseconds > 5000)
+                {
+                    throw new Exception(
+                        "No reply from SimGEN to NULL within 5 s " +
+                        "(last status " + lastStatus + "). " +
+                        "Check the SimGEN window for an error dialog.");
+                }
+
+                Thread.Sleep(5);
             }
 
-            return int.Parse(
-                status,
-                CultureInfo.InvariantCulture
-            );
+            return lastStatus;
         }
 
 
@@ -212,6 +334,29 @@ namespace D2S2.Testing
         }
 
 
+        // Initial position of the remote vehicle. Must be sent
+        // before the run, with timestamp "-". Without it SimGEN
+        // stops with "Remote motion before initial position
+        // has been specified".
+        //
+        // Latitude/longitude: degrees. Height: metres.
+        public void SetInitialPosition(
+            double latitudeDegrees,
+            double longitudeDegrees,
+            double height)
+        {
+            Send(
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "-,INIT_POS,v1_m1,{0:R},{1:R},{2:R}\r",
+                    latitudeDegrees,
+                    longitudeDegrees,
+                    height
+                )
+            );
+        }
+
+
         public void Arm()
         {
             Send("AR_NOWAIT\r");
@@ -224,9 +369,11 @@ namespace D2S2.Testing
         }
 
 
+        // "-,EN,1" ends the scenario immediately (format:
+        // <timestamp>,EN[,<ending_type>...]).
         public void End()
         {
-            Send("-,EN\r");
+            Send("-,EN,1\r");
         }
 
         public void Rewind()
@@ -238,17 +385,57 @@ namespace D2S2.Testing
         public void WaitForStatus(
             int wantedStatus)
         {
+            Stopwatch waited =
+                Stopwatch.StartNew();
+
             while (true)
             {
                 int status =
                     GetStatus();
+
+                // Log replies with data/errors while waiting.
+                string reply;
+
+                while (Notable.TryDequeue(out reply))
+                {
+                    LogMessage(
+                        "SimGEN reply: " +
+                        reply);
+                }
 
                 if (status == wantedStatus)
                 {
                     return;
                 }
 
-                Thread.Sleep(250);
+                // 7 = Ended: the run stopped (e.g. a fatal
+                // error) and will never reach the wanted status.
+                if (status == 7)
+                {
+                    throw new Exception(
+                        "SimGEN ended while waiting for status " +
+                        wantedStatus + ".");
+                }
+
+                if (waited.ElapsedMilliseconds > 60000)
+                {
+                    throw new Exception(
+                        "SimGEN did not reach status " +
+                        wantedStatus + " within 60 s (last status " +
+                        status + ").");
+                }
+
+                Thread.Sleep(50);
+            }
+        }
+
+
+        private void LogMessage(
+            string message)
+        {
+            if (Log != null)
+            {
+                Log(message);
             }
         }
 
@@ -271,7 +458,10 @@ namespace D2S2.Testing
         // The quaternion describes vehicle attitude relative
         // to the local geodetic NED frame.
         //
-        // Acceleration and jerk are currently set to zero.
+        // Acceleration:
+        //   WGS84 ECEF, metres/second^2
+        //
+        // Jerk is currently set to zero.
         // Angular-rate fields are omitted from the end.
         // ----------------------------------------------------
         public void SendMotionQuaternion(
@@ -284,6 +474,10 @@ namespace D2S2.Testing
             double vx,
             double vy,
             double vz,
+
+            double ax,
+            double ay,
+            double az,
 
             double q0,
             double q1,
@@ -331,7 +525,7 @@ namespace D2S2.Testing
 
             // MOTQ requires acceleration and jerk fields
             // before the quaternion. For now we explicitly
-            // send zero for all six.
+            // send zero for jerk.
             string command =
                 string.Format(
                     CultureInfo.InvariantCulture,
@@ -345,13 +539,13 @@ namespace D2S2.Testing
                     "{4:R},{5:R},{6:R}," +
 
                     // ECEF acceleration
-                    "0,0,0," +
+                    "{7:R},{8:R},{9:R}," +
 
                     // ECEF jerk
                     "0,0,0," +
 
                     // Quaternion
-                    "{7:R},{8:R},{9:R},{10:R}\r",
+                    "{10:R},{11:R},{12:R},{13:R}\r",
 
                     motionTime,
 
@@ -362,6 +556,10 @@ namespace D2S2.Testing
                     vx,
                     vy,
                     vz,
+
+                    ax,
+                    ay,
+                    az,
 
                     q0,
                     q1,
