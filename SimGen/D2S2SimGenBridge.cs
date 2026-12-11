@@ -45,7 +45,7 @@ namespace D2S2.Testing
 
         private double nextSendElapsed;
 
-        private int lateSends;
+        private bool sendingLate;
 
 
         // ====================================================
@@ -825,10 +825,27 @@ namespace D2S2.Testing
             }
 
 
-            // Late = arrives after the time it applies.
-            if (realTimeClock.Elapsed.TotalSeconds > elapsed)
+            // Late = arrives after the time it applies. Report
+            // only when this starts and when it stops.
+            double lateSeconds =
+                realTimeClock.Elapsed.TotalSeconds - elapsed;
+
+            if (lateSeconds > 0 && !sendingLate)
             {
-                lateSends++;
+                sendingLate = true;
+
+                ReportProgress(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Falling behind real time ({0:F2} s late).",
+                        lateSeconds));
+            }
+            else if (lateSeconds <= 0 && sendingLate)
+            {
+                sendingLate = false;
+
+                ReportProgress(
+                    "Back on time.");
             }
 
 
@@ -897,16 +914,6 @@ namespace D2S2.Testing
                         positionEcef.Z
                     )
                 );
-
-                if (lateSends > 0)
-                {
-                    ReportProgress(
-                        "Warning: " +
-                        lateSends +
-                        " MOTQ(s) sent late since the last report.");
-
-                    lateSends = 0;
-                }
 
                 string reply;
 
