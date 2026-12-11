@@ -31,6 +31,8 @@ namespace D2S2.Testing
 
         private DateTime simulationStart;
 
+        private bool canReportProgress;
+
 
         // ====================================================
         // Run
@@ -515,13 +517,11 @@ namespace D2S2.Testing
                     )
                 );
 
-
+                simgen.End();
+                simgen.Rewind();
                 simgen.SetTriggerMode();
-
-
                 simgen.SetStartTime(
                     simTime);
-
 
                 // ---------------------------------------------
                 // Initial MOTQ
@@ -547,7 +547,6 @@ namespace D2S2.Testing
                 ReportProgress(
                     "Initial MOTQ sent.");
 
-
                 simgen.Arm();
 
                 Quaternion64 orbitToBody =
@@ -572,35 +571,26 @@ namespace D2S2.Testing
                 ReportProgress(
                     "Waiting for SimGEN Armed...");
 
-
                 // Status 4 = Armed
                 simgen.WaitForStatus(4);
-
 
                 ReportProgress(
                     "SimGEN Armed.");
 
-
                 simgen.Run();
-
 
                 ReportProgress(
                     "Waiting for SimGEN Running...");
 
-
                 // Status 5 = Running
                 simgen.WaitForStatus(5);
-
 
                 ReportProgress(
                     "SimGEN Running.");
 
-
                 realTimeClock.Start();
 
-
                 firstIteration = false;
-
 
                 return;
             }
@@ -655,6 +645,28 @@ namespace D2S2.Testing
                 q2,
                 q3
             );
+
+            if (elapsed % 5 != 0)
+            {
+                canReportProgress = true;
+            }
+            else if (canReportProgress)
+            {
+                canReportProgress = false;
+                ReportProgress(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+
+                        "{0}: " +
+                        "X={1:F6}, Y={2:F6}, Z={3:F6}",
+
+                        simTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                        positionEcef.X,
+                        positionEcef.Y,
+                        positionEcef.Z
+                    )
+                );
+            }
         }
 
 

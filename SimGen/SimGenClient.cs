@@ -13,7 +13,6 @@ namespace D2S2.Testing
         private TcpClient client;
         private NetworkStream stream;
 
-
         public void Connect(string ipAddress)
         {
             client = new TcpClient();
@@ -228,6 +227,11 @@ namespace D2S2.Testing
         public void End()
         {
             Send("-,EN\r");
+        }
+
+        public void Rewind()
+        {
+            Send("RW\r");
         }
 
 
